@@ -59,7 +59,7 @@ def test_run_forever_processes_the_queue_one_at_a_time_and_stops_when_empty(tmp_
     monkeypatch.setattr(pipeline_module, "EpisodePlannerService", FakePlanner)
     monkeypatch.setattr(pipeline_module, "ContinuityChecker", FakeContinuityChecker)
     monkeypatch.setattr(pipeline_module, "ShotQueueService", make_shot_queue)
-    monkeypatch.setattr(pipeline_module, "DialogueMuxService", FakeDialogueMux)
+    monkeypatch.setattr("seriesai.services.dialogue_mux.DialogueMuxService", FakeDialogueMux)  # imported lazily by the pipeline
     monkeypatch.setattr(pipeline_module, "EpisodeEditorService", FakeEditor)
 
     service = EpisodePipelineService(_config(tmp_path), database, poll_seconds=0.01)

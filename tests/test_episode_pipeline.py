@@ -68,7 +68,7 @@ def _patch_happy_path(monkeypatch, database, shot_statuses=("completed", "comple
     monkeypatch.setattr(pipeline_module, "EpisodePlannerService", FakePlanner)
     monkeypatch.setattr(pipeline_module, "ContinuityChecker", FakeContinuityChecker)
     monkeypatch.setattr(pipeline_module, "ShotQueueService", lambda config, database: queue)
-    monkeypatch.setattr(pipeline_module, "DialogueMuxService", FakeDialogueMux)
+    monkeypatch.setattr("seriesai.services.dialogue_mux.DialogueMuxService", FakeDialogueMux)  # imported lazily by the pipeline
     monkeypatch.setattr(pipeline_module, "EpisodeEditorService", FakeEditor)
     return queue.shot_job_id
 
@@ -131,7 +131,7 @@ def test_run_resumes_from_a_saved_checkpoint_without_replanning(tmp_path, monkey
         raise AssertionError("planner must not run again on resume")
     monkeypatch.setattr(pipeline_module, "EpisodePlannerService", planner_should_not_be_called)
     monkeypatch.setattr(pipeline_module, "ContinuityChecker", FakeContinuityChecker)
-    monkeypatch.setattr(pipeline_module, "DialogueMuxService", FakeDialogueMux)
+    monkeypatch.setattr("seriesai.services.dialogue_mux.DialogueMuxService", FakeDialogueMux)  # imported lazily by the pipeline
     monkeypatch.setattr(pipeline_module, "EpisodeEditorService", FakeEditor)
 
     service = EpisodePipelineService(_config(tmp_path), database, poll_seconds=0.01)
@@ -146,7 +146,7 @@ def test_resume_pending_continues_the_interrupted_job_and_fails_ones_without_a_s
     shot_job_id = "resumed-shot-job-2"
     _insert_shots(database, shot_job_id, ("completed",))
     monkeypatch.setattr(pipeline_module, "ContinuityChecker", FakeContinuityChecker)
-    monkeypatch.setattr(pipeline_module, "DialogueMuxService", FakeDialogueMux)
+    monkeypatch.setattr("seriesai.services.dialogue_mux.DialogueMuxService", FakeDialogueMux)  # imported lazily by the pipeline
     monkeypatch.setattr(pipeline_module, "EpisodeEditorService", FakeEditor)
 
     lost_job_id, resumable_job_id = str(uuid.uuid4()), str(uuid.uuid4())

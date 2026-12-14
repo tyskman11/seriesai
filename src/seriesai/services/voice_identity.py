@@ -171,7 +171,7 @@ class VoiceIdentityService:
     def review_clusters(self, series_id: str, samples: int = 4) -> list[dict]:
         """List clusters with listening samples (Series/voice_review/<cluster>/). Sample files are cut once (idempotent) and reused on every later call."""
         with self.database.connect() as connection:
-            clusters = [dict(row) for row in connection.execute("SELECT cluster_id,character_id,segment_count,total_seconds,status FROM voice_clusters WHERE series_id=? ORDER BY cluster_id", (series_id,))]
+            clusters = [dict(row) for row in connection.execute("SELECT cluster_id,character_id,segment_count,total_seconds,status,is_extra FROM voice_clusters WHERE series_id=? ORDER BY cluster_id", (series_id,))]
         for cluster in clusters:
             cluster["sample_files"], cluster["sample_texts"] = [], []
             for index, segment in enumerate(self._best_segments(cluster["cluster_id"], samples), start=1):
@@ -204,13 +204,18 @@ class VoiceIdentityService:
         # cluster may point at the same character_id; build_references() combines them.
         with self.database.connect() as connection:
             if not connection.execute("SELECT 1 FROM characters WHERE character_id=? AND active=1", (character_id,)).fetchone(): raise ValueError(f"Unknown approved character: {character_id}")
-            changed = connection.execute("UPDATE voice_clusters SET character_id=?,status='approved' WHERE cluster_id=?", (character_id, cluster_id)).rowcount
+            changed = connection.execute("UPDATE voice_clusters SET character_id=?,status='approved',is_extra=0 WHERE cluster_id=?", (character_id, cluster_id)).rowcount
         if not changed: raise ValueError(f"Unknown voice cluster: {cluster_id}")
         return {"cluster_id": cluster_id, "character_id": character_id, "status": "approved"}
 
-    def reject_cluster(self, cluster_id: str) -> dict:
+    def reject_cluster(self, cluster_id: str, *, is_extra: bool = False) -> dict:
         with self.database.connect() as connection:
-            connection.execute("UPDATE voice_clusters SET character_id=NULL,status='rejected' WHERE cluster_id=?", (cluster_id,))
+            changed = connection.execute(
+                "UPDATE voice_clusters SET character_id=NULL,status='rejected',is_extra=? WHERE cluster_id=?",
+                (int(is_extra), cluster_id),
+            ).rowcount
+        if not changed:
+            raise ValueError(f"Unknown voice cluster: {cluster_id}")
         return {"cluster_id": cluster_id, "status": "rejected"}
 
     # -- references for the TTS backend --------------------------------------

@@ -163,48 +163,53 @@ class EpisodePipelineService:
     def queue_position(self, job_id: str) -> int:
         """1 = next in line (or already running); 0 if not found/not queued."""
         with self.database.connect() as connection:
-            rows = connection.execute("SELECT job_id FROM generation_jobs WHERE job_type='episode_pipeline' AND status IN ('running','pending') ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,created_at").fetchall()
+            connection.execute("CREATE TABLE IF NOT EXISTS job_queue_priority (job_id TEXT PRIMARY KEY, priority INTEGER NOT NULL DEFAULT 0)")
+            rows = connection.execute("SELECT j.job_id FROM generation_jobs j LEFT JOIN job_queue_priority q ON q.job_id=j.job_id WHERE j.job_type='episode_pipeline' AND j.status IN ('running','pending') ORDER BY CASE j.status WHEN 'running' THEN 0 ELSE 1 END, COALESCE(q.priority,0) DESC, j.created_at").fetchall()
         ids = [row[0] for row in rows]
         return ids.index(job_id) + 1 if job_id in ids else 0
 
     def queue_snapshot(self, limit: int = 20) -> list[dict]:
         with self.database.connect() as connection:
             rows = connection.execute(
-                "SELECT job_id,series_id,status,payload_json,checkpoint_json,created_at,updated_at,error_message FROM generation_jobs WHERE job_type='episode_pipeline' "
-                "ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,"
-                "CASE WHEN status IN ('running','pending') THEN created_at END ASC,"
-                "CASE WHEN status NOT IN ('running','pending') THEN updated_at END DESC LIMIT ?", (limit,)).fetchall()
+                "CREATE TABLE IF NOT EXISTS job_queue_priority (job_id TEXT PRIMARY KEY, priority INTEGER NOT NULL DEFAULT 0)"
+            )
+            rows = connection.execute(
+                "SELECT j.job_id,j.series_id,j.status,j.payload_json,j.checkpoint_json,j.created_at,j.updated_at,j.error_message,COALESCE(q.priority,0) AS priority FROM generation_jobs j LEFT JOIN job_queue_priority q ON q.job_id=j.job_id WHERE j.job_type='episode_pipeline' "
+                "ORDER BY CASE j.status WHEN 'running' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,"
+                "CASE WHEN j.status IN ('running','pending') THEN COALESCE(q.priority,0) END DESC,"
+                "CASE WHEN j.status IN ('running','pending') THEN j.created_at END ASC,"
+                "CASE WHEN j.status NOT IN ('running','pending') THEN j.updated_at END DESC LIMIT ?", (limit,)).fetchall()
         results = []
         for row in rows:
             payload, checkpoint = json.loads(row["payload_json"] or "{}"), json.loads(row["checkpoint_json"] or "{}")
             results.append({"job_id": row["job_id"], "series_id": row["series_id"], "status": row["status"], "episode_code": payload.get("episode_code"), "idea": payload.get("idea"),
-                             "title": checkpoint.get("title"), "stage": checkpoint.get("stage"), "counts": checkpoint.get("counts"),
+                             "title": checkpoint.get("title"), "stage": checkpoint.get("stage"), "counts": checkpoint.get("counts"), "priority": row["priority"],
                              "created_at": row["created_at"], "updated_at": row["updated_at"], "error": row["error_message"]})
         return results
 
-    def _next_runnable(self) -> tuple[str, str, dict, dict] | None:
+    def _next_runnable(self, order=()) -> tuple[str, str, dict, dict] | None:
         with self.database.connect() as connection:
             running = connection.execute("SELECT job_id,series_id,payload_json,checkpoint_json FROM generation_jobs WHERE job_type='episode_pipeline' AND status='running' ORDER BY updated_at DESC LIMIT 1").fetchone()
             if running: return running["job_id"], running["series_id"], json.loads(running["payload_json"] or "{}"), json.loads(running["checkpoint_json"] or "{}")
-            queued = connection.execute("SELECT job_id,series_id,payload_json FROM generation_jobs WHERE job_type='episode_pipeline' AND status='pending' ORDER BY created_at LIMIT 1").fetchone()
+            connection.execute("CREATE TABLE IF NOT EXISTS job_queue_priority (job_id TEXT PRIMARY KEY, priority INTEGER NOT NULL DEFAULT 0)")
+            rows = connection.execute("SELECT j.job_id,j.series_id,j.payload_json FROM generation_jobs j LEFT JOIN job_queue_priority q ON q.job_id=j.job_id WHERE j.job_type='episode_pipeline' AND j.status='pending' ORDER BY COALESCE(q.priority,0) DESC,j.created_at").fetchall()
+            ranks = {key: index for index, key in enumerate(order)}
+            queued = min(rows, key=lambda row: ranks.get(f"pipeline:{row['job_id']}", len(ranks)), default=None)
             if queued: return queued["job_id"], queued["series_id"], json.loads(queued["payload_json"] or "{}"), {}
         return None
 
-    def run_forever(self, progress: Callable[[str, dict], None] | None = None, poll_seconds: float = 3.0) -> None:
-        """One persistent worker: resumes an in-flight job, then works through the queue, forever.
+    def run_queued(self, item, progress=None) -> None:
+        job_id, series_id, payload, checkpoint = item
+        try:
+            self.run(series_id, payload["idea"], payload["duration_minutes"], payload["episode_code"], payload.get("notes"), progress, job_id=job_id, resume_checkpoint=checkpoint,
+                     character_ids=payload.get("character_ids"), crossover_series_id=payload.get("crossover_series_id"), crossover_character_ids=payload.get("crossover_character_ids"))
+        except Exception:
+            get_logger("episode_pipeline").exception("Job %s (%s) fehlgeschlagen", job_id, series_id)
 
-        Only one episode renders at a time (the local GPU is the bottleneck), but
-        any number of requests can queue up without being rejected.
-        """
+    def run_forever(self, progress=None, poll_seconds: float = 3.0) -> None:
         while True:
             item = self._next_runnable()
-            if not item:
-                time.sleep(poll_seconds); continue
-            job_id, series_id, payload, checkpoint = item
-            try:
-                self.run(series_id, payload["idea"], payload["duration_minutes"], payload["episode_code"], payload.get("notes"), progress, job_id=job_id, resume_checkpoint=checkpoint,
-                         character_ids=payload.get("character_ids"), crossover_series_id=payload.get("crossover_series_id"), crossover_character_ids=payload.get("crossover_character_ids"))
-            except Exception as error:
-                # Already recorded on the job row by run(); still log it here so a string of
-                # failures is visible in the terminal instead of disappearing silently.
-                get_logger("episode_pipeline").error("Job %s (%s) fehlgeschlagen: %s", job_id, series_id, error, exc_info=True)
+            if item:
+                self.run_queued(item, progress)
+            else:
+                time.sleep(poll_seconds)
