@@ -22,3 +22,24 @@ def test_scene_detection_returns_completed_result_for_precompleted_stage(tmp_pat
     result = SceneDetectionService(config, database).analyze_episode("demo_s01e01")
     assert result.status == "already_analyzed"
     assert result.scene_count == 1
+
+
+def test_last_single_frame_scene_uses_existing_frame(tmp_path, monkeypatch):
+    from scenedetect import FrameTimecode
+    from types import SimpleNamespace
+
+    service = SceneDetectionService(SimpleNamespace(paths=SimpleNamespace(project_root=tmp_path)), None)
+    monkeypatch.setattr(service, "_episode", lambda _: {"source_metadata_json": "cache/ffprobe.json", "source_path": "video.mp4", "source_deleted": False})
+    monkeypatch.setattr(service, "_stage", lambda _: None)
+    monkeypatch.setattr(service, "_stage_upsert", lambda *args: None)
+    monkeypatch.setattr("seriesai.services.scene_detection.detect", lambda *args, **kwargs: [(FrameTimecode(32380, 25.0), FrameTimecode(32381, 25.0))])
+    sampled = []
+    def extract(source, timestamp, output):
+        sampled.append(timestamp)
+        # Stop before the database write: this regression concerns sampling.
+        raise StopIteration
+    monkeypatch.setattr(service, "_extract_frame", extract)
+    import pytest
+    with pytest.raises(StopIteration):
+        service.analyze_episode("demo")
+    assert sampled == [1295.2]

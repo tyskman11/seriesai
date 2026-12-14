@@ -38,8 +38,28 @@ class SemanticAnalysisService:
         if not self.config.llm.enabled: raise RuntimeError("Local LLM disabled (llm.enabled: false)")
         self._stage(episode_id, "running", {})
         try:
-            prompt = "Analysiere dieses deutsche Episodentranskript. Extrahiere nur belegbare, wichtige Serienereignisse. Erfinde keine Fakten.\n\n" + row[2][:120000]
-            output = LlamaCppBackend(self.config.llm.base_url, self.config.llm.model_name, timeout_seconds=self.config.llm.timeout_seconds).structured_generate(prompt, SemanticOutput, system="Du bist ein praeziser Serienkontinuitaets-Analyst.")
+            backend = LlamaCppBackend(self.config.llm.base_url, self.config.llm.model_name, timeout_seconds=self.config.llm.timeout_seconds)
+            # Bound each request while retaining the complete transcript.
+            # Four UTF-8 bytes per character is a conservative token upper bound.
+            byte_budget = max(256, (self.config.llm.ctx_size - 4096) // 2)
+            chunks, current, size = [], [], 0
+            for character in row[2]:
+                encoded_size = len(character.encode("utf-8"))
+                if current and size + encoded_size > byte_budget:
+                    chunks.append("".join(current))
+                    current, size = [], 0
+                current.append(character)
+                size += encoded_size
+            if current:
+                chunks.append("".join(current))
+            outputs = []
+            for chunk in chunks:
+                prompt = "Analysiere diesen Teil eines deutschen Episodentranskripts. Extrahiere nur belegbare, wichtige Serienereignisse. Erfinde keine Fakten.\n\n" + chunk
+                outputs.append(backend.structured_generate(prompt, SemanticOutput, system="Du bist ein praeziser Serienkontinuitaets-Analyst."))
+            output = SemanticOutput(
+                summary_de="\n".join(part.summary_de for part in outputs),
+                events=[event for part in outputs for event in part.events],
+            )
             occurred_at = row[1] or datetime.now(timezone.utc).isoformat()
             with self.database.connect() as connection:
                 for event in output.events:

@@ -47,7 +47,9 @@ class SceneDetectionService:
         detected = []
         for position, (start, end) in enumerate(scene_list, start=1):
             start_seconds, end_seconds = start.get_seconds(), end.get_seconds()
-            midpoint = (start_seconds + end_seconds) / 2
+            # Scene ends are exclusive. Sample an actual frame, including for
+            # one-frame scenes at EOF, rather than a time after the last PTS.
+            midpoint = ((start.get_frames() + end.get_frames() - 1) // 2) / start.get_framerate()
             output = frame_dir / f"scene_{position:04d}_{midpoint:010.3f}.jpg"
             if not output.exists():
                 self._extract_frame(source_path, midpoint, output)
@@ -90,11 +92,19 @@ class SceneDetectionService:
             return int(connection.execute("SELECT COUNT(*) FROM scenes WHERE episode_id = ?", (episode_id,)).fetchone()[0])
 
     def _extract_frame(self, source: Path, timestamp: float, output: Path) -> None:
-        temporary = output.with_suffix(".partial.jpg")
+        temporary = output.with_name(f"{output.stem}.{uuid.uuid4().hex}.partial.jpg")
         try:
             subprocess.run([self.config.paths.ffmpeg, "-y", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "3", str(temporary)], check=True, capture_output=True, text=True, timeout=120)
+            if not temporary.is_file() or temporary.stat().st_size == 0:
+                # Accurate decoding can recover a frame when fast input seeking
+                # lands beyond the last decodable frame of a damaged segment.
+                subprocess.run([self.config.paths.ffmpeg, "-y", "-i", str(source), "-ss", f"{timestamp:.3f}", "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "3", str(temporary)], check=True, capture_output=True, text=True)
+            if not temporary.is_file() or temporary.stat().st_size == 0:
+                raise RuntimeError(f"Kein dekodierbares Szenenbild bei {timestamp:.3f} s in {source.name}")
             temporary.replace(output)
         except subprocess.CalledProcessError as error:
             if temporary.exists():
                 temporary.unlink()
             raise RuntimeError(error.stderr[-2000:]) from error
+        finally:
+            temporary.unlink(missing_ok=True)
