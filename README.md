@@ -2,13 +2,13 @@
 
 SeriesAI is a **local-first, resumable** system for building a persistent “Series Brain” from existing TV episodes and using it to plan, generate, render, review, and commit new episodes. It never requires OpenAI, Claude, cloud services, API keys, or token-based services.
 
-Current version: **0.1.3**. User-visible changes are recorded in [CHANGELOG.md](CHANGELOG.md).
+Current version: **0.3.5**. User-visible changes are recorded in [CHANGELOG.md](CHANGELOG.md).
 
 ## Portability
 
 The project uses paths relative to its own root. `config.yaml` resolves `.` as the project directory, `Series` as the data directory, and ComfyUI as the portable folder `..\00 - DO NOT LIST\ComfyUI_windows_portable`. SQLite stores source, cache, artifact, and transcript paths relative to the project root. Move the entire `SeriesAI` folder together with the `00 - DO NOT LIST` folder without editing global drive paths.
 
-Status: the local analysis, review, planning, continuity, shot-queue, assembly, explicit-commit and ComfyUI-wrapper foundations are implemented. Video, vision, and TTS backends remain deliberately unconfigured until suitable local models are selected for the available hardware.
+Status: the full chain is implemented and in use: import, scene/transcript/semantic analysis, character and voice review, face grouping and naming (including online cast-photo linking), episode planning, continuity gate, resumable shot queue, ComfyUI rendering (private instance on port 8189), cloned-voice dubbing, assembly and explicit commit. What still needs people or time rather than code: reviewing characters, voices and face clusters per series, a TMDB key for live-action cast lookup, and the hours of local analysis/rendering.
 
 ## Project layout
 
@@ -31,7 +31,15 @@ Status: the local analysis, review, planning, continuity, shot-queue, assembly, 
 
 ## Installation and start
 
-Requires Python 3.10+ and Git. FFmpeg was detected on this PC. The launcher installs Python dependencies; the LLM (llama.cpp) remains strictly local. Vision, TTS, and video models are intentionally interchangeable local backends rather than bundled downloads.
+Requires Python 3.10+ and Git. For a fresh local clone:
+
+```text
+git clone https://github.com/tyskman11/seriesai.git
+cd seriesai
+python start.py
+```
+
+The launcher creates the local environment and installs the required dependencies. The clone intentionally contains no episode source files, databases, generated episodes, models, credentials, or API keys. Those assets remain on the user's own machine. The LLM (llama.cpp) remains strictly local; vision, TTS, and video models are interchangeable local backends rather than bundled downloads.
 
 ```text
 cd <PROJECT_ROOT>
@@ -368,6 +376,34 @@ python -m seriesai.cli synthesize-dialogue --character-id kenzie_001 --text "Hal
 ```
 
 The cleanest clips of each approved cluster become `Series/voices/<character_id>/ref_*.wav`, which XTTS clones.
+
+## Face identity (automatic grouping and naming)
+
+Faces found in the scene frames are embedded once (OpenCV YuNet + SFace, cached in the database), grouped
+into per-series clusters and then named **per cluster** instead of crop by crop. Nothing is assigned to a
+character without a reviewed cluster or a clear online match.
+
+```powershell
+python -m seriesai.cli collect-detected-faces --series-id game_shakers   # detect faces ("Gesichter suchen")
+python -m seriesai.cli cluster-faces --series-id game_shakers             # embed once, cluster, write Series/face_review/index.html
+python -m seriesai.cli link-faces-online --series-id game_shakers         # optional: name clusters from public cast photos
+python -m seriesai.cli assign-face-cluster --cluster-id fc_game_shakers_001 --character-id <id>
+python -m seriesai.cli unassign-face-cluster --cluster-id fc_game_shakers_001
+python -m seriesai.cli reject-face-cluster --cluster-id fc_game_shakers_002
+python -m seriesai.cli show-scene-cast --episode-id game_shakers_s01e01
+```
+
+- The dashboard section **Gesichtsgruppen: Personen zuordnen** shows the clusters with an assign / reject /
+  *Zuordnung zurücknehmen* button each. Naming a cluster turns its closest faces into anchors and matches the
+  rest of the series from the cached embeddings.
+- `analyze-series` runs this as a last, best-effort stage (`--skip-faces` turns it off). It never fails the analysis.
+- **Online linking** (`web_references` in `config.yaml`): live-action cast photos come from TMDB (free API key in
+  `tmdb_api_key` or `TMDB_API_KEY`), anime characters from Jikan/MyAnimeList (no key). Only the series title is sent.
+  A cluster is linked only if the face match is clearly best *and* the character name matches exactly one approved
+  character; everything weaker is stored as a suggestion. After *unassign* the series falls back to suggestions
+  only (`link-faces-online --reenable-auto` lifts that). IMDb is not used (no free API, scraping forbidden).
+- Detector and recognizer are trained on real faces; drawn/anime faces are often not detected, so expect few results there.
+- Faces named via a cluster beyond its anchors are marked `auto_face` and are **not** used for LoRA training.
 
 ## Admin (coordinator) vs. worker: web UI roles
 

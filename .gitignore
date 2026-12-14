@@ -31,3 +31,7 @@ runtime/
 *.tmp
 
 pool/
+
+logs/*.log*
+Series/voice_review/
+Series/face_review/
