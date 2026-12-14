@@ -22,6 +22,7 @@ Aufruf:
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 import time
@@ -42,7 +43,11 @@ def _configured_comfyui() -> Path:
 COMFYUI_MODELS = _configured_comfyui() / "models"
 
 # (huggingface_repo, datei_im_repo, ziel_unterordner, ziel_dateiname)
-MODELS = [
+# The default profile is deliberately the existing LTX stack.  High-quality Wan
+# is opt-in: its two additional files are about 16.7 GB and must never start
+# downloading merely because the NAS service was restarted.
+MODEL_PROFILES = {
+    "ltx23": [
     ("unsloth/LTX-2.3-GGUF", "ltx-2.3-22b-dev-Q4_K_M.gguf", "unet", "ltx-2.3-22b-dev-Q4_K_M.gguf"),
     ("unsloth/LTX-2.3-GGUF", "vae/ltx-2.3-22b-dev_video_vae.safetensors", "vae", "ltx-2.3-22b-dev_video_vae.safetensors"),
     ("unsloth/LTX-2.3-GGUF", "vae/ltx-2.3-22b-dev_audio_vae.safetensors", "vae", "ltx-2.3-22b-dev_audio_vae.safetensors"),
@@ -51,7 +56,13 @@ MODELS = [
     ("unsloth/gemma-3-12b-it-qat-GGUF", "mmproj-BF16.gguf", "text_encoders", "mmproj-BF16.gguf"),
     ("Lightricks/LTX-2.3", "ltx-2.3-22b-distilled-lora-384.safetensors", "loras", "ltx-2.3-22b-distilled-lora-384.safetensors"),
     ("Lightricks/LTX-2.3", "ltx-2.3-spatial-upscaler-x2-1.1.safetensors", "latent_upscale_models", "ltx-2.3-spatial-upscaler-x2-1.1.safetensors"),
-]
+    ],
+    "wan22-quality": [
+        ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors", "diffusion_models", "wan2.2_ti2v_5B_fp16.safetensors"),
+        ("Comfy-Org/Wan_2.1_ComfyUI_repackaged", "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "text_encoders", "umt5_xxl_fp8_e4m3fn_scaled.safetensors"),
+        ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/vae/wan2.2_vae.safetensors", "vae", "wan2.2_vae.safetensors"),
+    ],
+}
 
 
 def hf_url(repo: str, path: str) -> str:
@@ -127,6 +138,7 @@ def download(url: str, dest: Path, expected_size: int | None) -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", choices=sorted(MODEL_PROFILES), default="ltx23", help="Modellprofil: ltx23 (vorhanden) oder wan22-quality (bessere Bild-zu-Video-Qualitaet, ca. 16.7 GB Zusatzdownload).")
     parser.add_argument("--only", help="Nur Modelle in diesen Zielordner laden (z.B. unet, vae, text_encoders, loras, latent_upscale_models)")
     parser.add_argument("--list", action="store_true", help="Nur Status anzeigen, nichts herunterladen")
     args = parser.parse_args()
@@ -136,25 +148,51 @@ def main() -> int:
         print("Erwartet wird der Ordner aus paths.comfyui in config.yaml (relativ zum Projektroot).")
         return 1
 
-    print(f"ComfyUI-Modellordner: {COMFYUI_MODELS}\n")
+    models = MODEL_PROFILES[args.profile]
+    print(f"ComfyUI-Modellordner: {COMFYUI_MODELS}\nProfil: {args.profile}\n")
+
+    # A partial file may be resumed, but two processes appending to the same
+    # file would corrupt it.  SeriesAI and a manually started helper therefore
+    # share one profile-specific lock.
+    lock = COMFYUI_MODELS / f".{args.profile}.download.lock"
+    lock_fd = None
+    if not args.list:
+        if lock.exists():
+            try:
+                owner = int(re.search(r"pid=(\d+)", lock.read_text(encoding="utf-8")).group(1))
+                os.kill(owner, 0)
+            except (AttributeError, OSError, ValueError):
+                # A reboot or an interrupted old process must not permanently
+                # prevent the resumable transfer from continuing.
+                lock.unlink(missing_ok=True)
+        try:
+            lock_fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(lock_fd, f"pid={os.getpid()} started={time.time()}\n".encode())
+            os.close(lock_fd); lock_fd = None
+        except FileExistsError:
+            print(f"Download fuer Profil {args.profile} laeuft bereits ({lock}).")
+            return 3
 
     ok_all = True
-    for repo, path_in_repo, subdir, filename in MODELS:
-        if args.only and args.only != subdir:
-            continue
-        url = hf_url(repo, path_in_repo) + "?download=true"
-        dest = COMFYUI_MODELS / subdir / filename
-        if args.list:
-            status = "vorhanden" if dest.exists() else "fehlt"
-            print(f"[{status:9}] {subdir}/{filename}")
-            continue
-        size = remote_size(hf_url(repo, path_in_repo))
-        if not download(url, dest, size):
-            ok_all = False
-
-    if not args.list:
-        print("\nAlle Modelle bearbeitet." if ok_all else "\nEinige Downloads sind unvollstaendig - Skript erneut ausfuehren zum Fortsetzen.")
-    return 0 if ok_all else 2
+    try:
+        for repo, path_in_repo, subdir, filename in models:
+            if args.only and args.only != subdir:
+                continue
+            url = hf_url(repo, path_in_repo) + "?download=true"
+            dest = COMFYUI_MODELS / subdir / filename
+            if args.list:
+                status = "vorhanden" if dest.exists() else "fehlt"
+                print(f"[{status:9}] {subdir}/{filename}")
+                continue
+            size = remote_size(hf_url(repo, path_in_repo))
+            if not download(url, dest, size):
+                ok_all = False
+        if not args.list:
+            print("\nAlle Modelle bearbeitet." if ok_all else "\nEinige Downloads sind unvollstaendig - naechster SeriesAI-Start setzt fort.")
+        return 0 if ok_all else 2
+    finally:
+        if lock_fd is not None: os.close(lock_fd)
+        if not args.list: lock.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

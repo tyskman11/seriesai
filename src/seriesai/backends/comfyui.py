@@ -9,7 +9,9 @@ from collections.abc import Callable
 from pathlib import Path
 import socket
 import subprocess
+import sys
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from .base import VideoBackend
@@ -20,6 +22,10 @@ from ..config import ComfyUIConfig
 DEFAULT_NEGATIVE_PROMPT = ("blurry, low quality, oversaturated, overexposed, static, still image, worst quality, jpeg artifacts, "
                        "ugly, deformed, disfigured, extra fingers, poorly drawn hands, poorly drawn face, extra limbs, fused fingers, "
                        "three legs, cluttered background, walking backwards, text, subtitles, watermark, logo")
+
+
+class ComfyUIRenderInterrupted(RuntimeError):
+    """ComfyUI acknowledged an explicit interruption."""
 
 
 class ComfyUIWorkflowBackend(VideoBackend):
@@ -38,8 +44,11 @@ class ComfyUIWorkflowBackend(VideoBackend):
             raise ValueError("comfyui_api.workflow_template is required for local rendering")
         self.config, self.comfyui_root, self.project_root = config, comfyui_root, project_root
         self.base_url = config.api_url.rstrip("/")
-        if not self.base_url.startswith("http://127.0.0.1") and not self.base_url.startswith("http://localhost"):
-            raise ValueError("ComfyUI API must be a local loopback address on the rendering worker")
+        endpoint = urlsplit(self.base_url)
+        private_root = (self.project_root.parent / "ComfyUI" / "ComfyUI").resolve()
+        if (endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "localhost"}
+                or endpoint.port != 8189 or self.comfyui_root.resolve() != private_root):
+            raise ValueError("SeriesAI requires its selected ComfyUI at ../ComfyUI/ComfyUI on http://127.0.0.1:8189")
 
     def is_running(self) -> bool:
         try:
@@ -50,23 +59,26 @@ class ComfyUIWorkflowBackend(VideoBackend):
     @staticmethod
     def launch_args(intensity: str, gpu_vram_gb: int) -> list[str]:
         """Same VRAM policy as start.py: small GPUs always stay on --lowvram."""
-        base = ["--windows-standalone-build", "--disable-auto-launch", "--enable-manager"]
+        base = ["--windows-standalone-build", "--disable-auto-launch", "--listen", "127.0.0.1", "--port", "8189"]
         if gpu_vram_gb <= 12 and intensity == "full": return base + ["--lowvram", "--reserve-vram", "0.5"]
         if intensity == "eco": return base + ["--lowvram", "--reserve-vram", "2"]
         if intensity == "full": return base + ["--normalvram", "--reserve-vram", "0.5"]
         return base + ["--lowvram", "--reserve-vram", "1"]
 
     def _launch_in_progress(self) -> bool:
-        """True while some ComfyUI main.py process exists (e.g. started by start.py and still booting)."""
+        """True only while the private SeriesAI ComfyUI process is booting."""
         try:
+            python = str(self.comfyui_root.resolve().parent / "python_embeded" / "python.exe").replace("'", "''")
             out = subprocess.run(["powershell", "-NoProfile", "-Command",
-                                  "(@(Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -like '*ComfyUI*main.py*' })).Count"],
+                                  ("(@(Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' "
+                                   f"-and $_.CommandLine -like '*{python}*' -and $_.CommandLine -like '*ComfyUI*main.py*' "
+                                   "-and $_.CommandLine -like '*--port 8189*' })).Count")],
                                  capture_output=True, text=True, timeout=30).stdout.strip()
             return out.isdigit() and int(out) > 0
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def ensure_running(self, intensity: str = "full", gpu_vram_gb: int = 6, log=None, timeout: float = 3600.0) -> None:
+    def ensure_running(self, intensity: str = "full", gpu_vram_gb: int = 6, log=None, timeout: float | None = None) -> None:
         """Start the portable ComfyUI (``<paths.comfyui>/..``) if its API does not answer, then wait for it."""
         say = log or (lambda message: None)
         if self.is_running(): return
@@ -74,34 +86,55 @@ class ComfyUIWorkflowBackend(VideoBackend):
         python = portable / "python_embeded" / "python.exe"
         if not python.exists():
             raise RuntimeError(f"ComfyUI nicht startbar: {python} fehlt (python start.py installiert es)")
+        if sys.platform != "win32":
+            # python_embeded is a Windows build; executing it elsewhere raises OSError
+            # ("Exec format error"), which the worker would misreport as a network outage.
+            raise RuntimeError(f"ComfyUI nicht startbar: {python} ist eine Windows-Installation und kann auf "
+                               f"{sys.platform} nicht ausgefuehrt werden. ComfyUI muss auf dem Windows-Rechner laufen "
+                               "(Port 8189 erreichbar machen) oder hier nativ installiert werden.")
+        process = None
         if self._launch_in_progress():
             say("ComfyUI startet bereits, warte auf die API ...")
         else:
-            say(f"ComfyUI nicht erreichbar - starte {portable.name} ...")
-            logfile = (Path(self.project_root) / "logs" / "comfyui.log").open("ab")
+            say("Private SeriesAI-ComfyUI nicht erreichbar - starte sie auf Port 8189 ...")
+            log_dir = Path(self.project_root) / "runtime" / "logs"; log_dir.mkdir(parents=True, exist_ok=True)
+            logfile = (log_dir / "comfyui.log").open("ab")
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            subprocess.Popen([str(python), "-s", "ComfyUI/main.py", *self.launch_args(intensity, gpu_vram_gb)],
-                             cwd=portable, stdout=logfile, stderr=subprocess.STDOUT, creationflags=flags)
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+            try:
+                process = subprocess.Popen([str(python), "-s", "ComfyUI/main.py", *self.launch_args(intensity, gpu_vram_gb)],
+                                 cwd=portable, stdout=logfile, stderr=subprocess.STDOUT, creationflags=flags)
+            except OSError as error:
+                raise RuntimeError(f"ComfyUI nicht startbar: {error}") from error
+        while True:
             if self.is_running(): say("ComfyUI bereit."); return
+            if process is not None and process.poll() is not None:
+                raise RuntimeError(f"ComfyUI beendete sich beim Start (Code {process.returncode}); siehe runtime/logs/comfyui.log")
             time.sleep(3)
-        raise RuntimeError(f"ComfyUI antwortet nach {int(timeout)} s nicht (siehe logs/comfyui.log)")
 
     def render_shot(self, specification: dict, on_submitted: Callable[[str], None] | None = None) -> str:
         template_path = self.config.workflow_template
         reference_image = specification.get("reference_image")
-        if reference_image and self.config.img2video_workflow_template:
+        template = json.loads(Path(template_path).read_text(encoding="utf-8"))
+        exclusive = template.get("_exclusive_image_to_video") is True
+        if exclusive:
+            image_path = self.project_root / (reference_image or "workflows/neutral_start_frame.png")
+            specification = {**specification, "image_filename": self._upload_image(image_path)}
+        elif reference_image and self.config.img2video_workflow_template:
             # A real face crop of the shot's character anchors the generation, instead of pure
             # text-to-video (which cannot reproduce a specific person's likeness at all).
-            template_path = self.config.img2video_workflow_template
+            # Native Wan 2.2 preserves a supplied character/scene reference
+            # far better than the 22B LTX GGUF path.  Do not submit an invalid
+            # workflow while its intentionally on-demand model profile is
+            # incomplete; transparently retain the compatible LTX fallback.
+            quality = self.config.quality_img2video_workflow_template
+            template_path = quality if quality and self._wan_quality_models_ready() else self.config.img2video_workflow_template
             specification = {**specification, "image_filename": self._upload_image(Path(self.project_root) / reference_image)}
-        template = json.loads(Path(template_path).read_text(encoding="utf-8"))
+            template = json.loads(Path(template_path).read_text(encoding="utf-8"))
         client_id = str(uuid.uuid4())
         defaults = {**self.RENDER_DEFAULTS, "steps": self.config.steps, "cfg": self.config.cfg}
         workflow = self._replace(template, {**defaults, **specification})
         lora_name = specification.get("lora_name")
-        if lora_name:
+        if lora_name and not exclusive:
             workflow = self._inject_lora(workflow, lora_name)
         queued = self._post("/prompt", {"prompt": workflow, "client_id": f"seriesai-{client_id}"})
         prompt_id = queued.get("prompt_id")
@@ -110,10 +143,18 @@ class ComfyUIWorkflowBackend(VideoBackend):
         if on_submitted: on_submitted(str(prompt_id))
         return self.wait_for_prompt(str(prompt_id), specification)
 
+    def _wan_quality_models_ready(self) -> bool:
+        models = self.comfyui_root / "models"
+        return all((models / folder / name).is_file() for folder, name in (
+            ("diffusion_models", "wan2.2_ti2v_5B_fp16.safetensors"),
+            ("text_encoders", "umt5_xxl_fp8_e4m3fn_scaled.safetensors"),
+            ("vae", "wan2.2_vae.safetensors"),
+        ))
+
     def wait_for_prompt(self, prompt_id: str, specification: dict) -> str:
-        deadline = time.monotonic() + self.config.timeout_seconds
+        deadline = None if self.config.timeout_seconds is None else time.monotonic() + self.config.timeout_seconds
         missing = 0
-        while time.monotonic() < deadline:
+        while deadline is None or time.monotonic() < deadline:
             try:
                 history = self._get(f"/history/{prompt_id}")
             except RuntimeError:
@@ -128,6 +169,9 @@ class ComfyUIWorkflowBackend(VideoBackend):
                 status = record.get("status", {})
                 if status.get("status_str") == "error":
                     messages = status.get("messages", [])
+                    if any(isinstance(message, (list, tuple)) and message
+                           and message[0] == "execution_interrupted" for message in messages):
+                        raise ComfyUIRenderInterrupted(f"ComfyUI prompt {prompt_id} was cancelled")
                     raise RuntimeError("ComfyUI shot failed: " + json.dumps(messages, ensure_ascii=False)[-2000:])
                 outputs = record.get("outputs", {})
                 asset = self._first_video(outputs)

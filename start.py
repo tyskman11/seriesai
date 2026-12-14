@@ -22,6 +22,7 @@ import threading
 import zipfile
 from pathlib import Path
 from urllib.error import URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -272,8 +273,22 @@ def configured_gpu_vram_gb() -> int:
     return int(value.group(1)) if value else 6
 
 
+def configured_comfyui_url() -> str:
+    """Return SeriesAI's private loopback endpoint, never a shared project URL."""
+    value = flat_settings("comfyui_api").get("api_url", "http://127.0.0.1:8189").rstrip("/")
+    parsed = urlsplit(value)
+    if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"} or parsed.port != 8189:
+        raise ValueError("SeriesAI benötigt seine private ComfyUI-API http://127.0.0.1:8189")
+    return value
+
+
 def comfyui_args_for_intensity(intensity: str) -> list[str]:
-    base = ["--windows-standalone-build", "--disable-auto-launch"]   # ohne --enable-manager: der Manager braucht pip/uv, das die portable Installation nicht hat (Absturz beim Start)
+    # Fixed private port and loopback binding ensure another dashboard can neither
+    # claim nor expose the SeriesAI renderer.
+    base = ["--disable-auto-launch", "--listen", "127.0.0.1", "--port", "8189"]
+    # The portable Windows bundle needs this flag; Linux installs from source
+    # must not receive it because there is no embedded-Python layout there.
+    if os.name == "nt": base.insert(0, "--windows-standalone-build")
     # --normalvram keeps whole model blocks resident; on a small card (the 22B LTX needs far more
     # than 6-8 GB) that fails to start or OOMs, so small GPUs always stay on --lowvram.
     if configured_gpu_vram_gb() <= 12 and intensity == "full": return base + ["--lowvram", "--reserve-vram", "0.5"]
@@ -359,15 +374,21 @@ class Supervisor:
 
 
 SUPERVISOR = Supervisor()
-COMFYUI_URL = "http://127.0.0.1:8188"
+COMFYUI_URL = configured_comfyui_url()
 COMFYUI_WATCHDOG = False   # enabled by main() once this terminal owns the local render stack
 
 
 def configured_comfyui_root() -> Path | None:
-    """The portable ComfyUI folder (parent of ``ComfyUI``) from ``paths.comfyui``."""
+    """The shared AI-Pool ComfyUI project folder (parent of ``ComfyUI``)."""
     match = re.search(r"(?ms)^paths:\s*(.*?)(?=^[A-Za-z_]+:|\Z)", (ROOT / "config.yaml").read_text(encoding="utf-8"))
     value = re.search(r"^\s*comfyui:\s*[\"']?([^\"'#\r\n]+?)[\"']?\s*(?:#.*)?$", match.group(1), re.MULTILINE) if match else None
-    return (ROOT / value.group(1)).resolve().parent if value else None
+    if not value:
+        return None
+    comfyui = (ROOT / value.group(1)).resolve()
+    project_root = (ROOT.parent / "ComfyUI").resolve()
+    if comfyui != project_root / "ComfyUI":
+        raise ValueError(f"SeriesAI-ComfyUI muss unter {project_root} liegen, nicht unter {comfyui}")
+    return project_root
 
 
 COMFYUI_RELEASE_API = "https://api.github.com/repos/comfyanonymous/ComfyUI/releases/latest"
@@ -386,7 +407,23 @@ def ensure_comfyui_install() -> None:
     """
     if configured_video_backend() != "comfyui": return
     root = configured_comfyui_root()
-    if not root or os.name != "nt": return
+    if not root: return
+    if os.name != "nt":
+        comfy = root / "ComfyUI"
+        python = root / ".nas-runtime" / ".venv" / "bin" / "python"
+        if not comfy.joinpath("main.py").exists():
+            print(f"[ComfyUI] Linux-Installation fehlt; lade ComfyUI nach {root} ...", flush=True)
+            root.mkdir(parents=True, exist_ok=True)
+            if subprocess.run(["git", "clone", "--depth", "1", "https://github.com/comfyanonymous/ComfyUI.git", str(comfy)]).returncode != 0:
+                print("[ComfyUI] Klonen fehlgeschlagen (Git/Netz prüfen).", flush=True); return
+        if not python.exists():
+            print("[ComfyUI] Erstelle isolierte Linux-Python-Umgebung ...", flush=True)
+            if subprocess.run([sys.executable, "-m", "venv", str(root / ".nas-runtime" / ".venv")]).returncode != 0:
+                print("[ComfyUI] Python-Umgebung konnte nicht erstellt werden.", flush=True); return
+        requirements = comfy / "requirements.txt"
+        if requirements.exists() and not _pip_install(python, "-r", str(requirements)):
+            print("[ComfyUI] Abhängigkeiten konnten nicht installiert werden.", flush=True)
+        return
     python = root / "python_embeded" / "python.exe"
     if not python.exists():
         print(f"[ComfyUI] Nicht gefunden; installiere die portable Version nach {root} ...", flush=True)
@@ -422,10 +459,53 @@ def ensure_comfyui_install() -> None:
         subprocess.run([str(venv_python()), str(ROOT / "app.py")], cwd=ROOT)
 
 
+def ensure_wan22_quality_models() -> None:
+    """Download or verify the optional native Wan 2.2 profile before rendering.
+
+    The downloader owns resumable .part files and a profile lock, so restarts
+    simply continue an interrupted transfer instead of redownloading it.
+    """
+    if configured_video_backend() != "comfyui": return
+    root = configured_comfyui_root()
+    if not root:
+        print("[Wan 2.2] ComfyUI-Pfad fehlt; Modellpruefung uebersprungen.", flush=True); return
+    models = root / "ComfyUI" / "models"
+    required = (
+        models / "diffusion_models" / "wan2.2_ti2v_5B_fp16.safetensors",
+        models / "text_encoders" / "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+        models / "vae" / "wan2.2_vae.safetensors",
+    )
+    if all(path.is_file() for path in required):
+        print("[Wan 2.2] High-Quality-Profil vollstaendig vorhanden.", flush=True); return
+    missing = ", ".join(path.name for path in required if not path.is_file())
+    print(f"[Wan 2.2] High-Quality-Modelle fehlen ({missing}); starte fortsetzbaren Download ...", flush=True)
+    code = subprocess.run([str(venv_python()), str(ROOT / "app.py"), "--profile", "wan22-quality"], cwd=ROOT).returncode
+    if code == 0:
+        print("[Wan 2.2] High-Quality-Profil bereit.", flush=True)
+    elif code == 3:
+        print("[Wan 2.2] Download laeuft bereits in einem anderen SeriesAI-Prozess.", flush=True)
+    else:
+        print("[Wan 2.2] Download unterbrochen; der naechste SeriesAI-Start setzt ihn fort.", flush=True)
+
+
 def comfyui_process_exists() -> bool:
-    """True while any ComfyUI main.py process is alive, also one still booting (slow network drives take minutes)."""
-    if os.name != "nt": return False
-    command = "(@(Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -like '*ComfyUI*main.py*' })).Count"
+    """True only while this project's private ComfyUI process is still booting."""
+    if os.name != "nt":
+        try:
+            root = configured_comfyui_root()
+            if not root: return False
+            # Only this project's private instance (own interpreter, port 8189): the shared pool ComfyUI must not count.
+            pattern = re.escape(str(root / ".nas-runtime" / ".venv" / "bin" / "python")) + r".*ComfyUI/main\.py.*--port 8189"
+            return subprocess.run(["pgrep", "-f", pattern], capture_output=True, timeout=5).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+    root = configured_comfyui_root()
+    if not root:
+        return False
+    marker = str(root / "python_embeded" / "python.exe").replace("'", "''")
+    command = ("(@(Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' "
+               f"-and $_.CommandLine -like '*{marker}*' -and $_.CommandLine -like '*ComfyUI*main.py*' "
+               "-and $_.CommandLine -like '*--port 8189*' })).Count")
     try:
         out = subprocess.run(["powershell", "-NoProfile", "-Command", command], capture_output=True, text=True, timeout=30).stdout.strip()
         return out.isdigit() and int(out) > 0
@@ -439,11 +519,11 @@ def ensure_comfyui() -> None:
     if request_json(f"{COMFYUI_URL}/system_stats"):
         print("[ComfyUI] laeuft bereits.", flush=True); return
     if comfyui_process_exists():
-        print("[ComfyUI] ein Prozess startet bereits (z. B. durch ein anderes Projekt) - klinke mich ein, sobald er antwortet.", flush=True); return
+        print("[ComfyUI] die private SeriesAI-Instanz startet bereits; warte auf Port 8189.", flush=True); return
     root = configured_comfyui_root()
-    python = root / "python_embeded" / "python.exe" if root else None
+    python = (root / "python_embeded" / "python.exe") if root and os.name == "nt" else ((root / ".nas-runtime" / ".venv" / "bin" / "python") if root else None)
     if not python or not python.exists():
-        print("[ComfyUI] python_embeded nicht gefunden; bitte ComfyUI manuell starten.", flush=True); return
+        print(f"[ComfyUI] Installation fehlt oder ist unvollständig unter {root}; starte SeriesAI erneut zum Einrichten.", flush=True); return
     intensity = configured_work_intensity()
     print(f"[ComfyUI] Arbeitsintensitaet: {intensity}", flush=True)
     SUPERVISOR.spawn("ComfyUI", [str(python), "-s", "ComfyUI/main.py", *comfyui_args_for_intensity(intensity)], root)
@@ -699,7 +779,8 @@ def ensure_vision_server() -> None:
     settings = vision_settings()
     host, _, port = base_url.split("//", 1)[-1].partition(":")
     command = [str(executable), "-m", str(model), "--mmproj", str(projector), "--host", host, "--port", port or "11436",
-               "-c", settings.get("ctx_size", "4096"), "-ngl", settings.get("gpu_layers", "0"), "--jinja"]
+               "-c", settings.get("ctx_size", "4096"), "-ngl", settings.get("gpu_layers", "0"),
+               "--image-min-tokens", settings.get("image_min_tokens", "1024"), "--jinja"]
     print(f"[Vision] Starte llama-server mit {model.name} und {projector.name} ...", flush=True)
     SUPERVISOR.spawn("Vision", command, ROOT)
     for _ in range(600):
@@ -875,8 +956,10 @@ def main() -> None:
     parser.add_argument("--port", default=PORT, type=int)
     parser.add_argument("--refresh-seconds", type=float, default=5.0)
     parser.add_argument("--no-install", action="store_true", help="Skip the Python package and model download/verification step.")
+    parser.add_argument("--install-comfyui", action="store_true", help="Installiere nur die lokale ComfyUI-Laufzeit, auch zusammen mit --no-install.")
     parser.add_argument("--no-llm", action="store_true", help="Do not start llama.cpp (useful for dashboard-only diagnostics).")
     parser.add_argument("--no-render-worker", action="store_true", help="Do not start the optional configured local render worker.")
+    parser.add_argument("--no-video-model-download", action="store_true", help="Keinen automatischen Wan-2.2-High-Quality-Download starten.")
     args = parser.parse_args()
     if not acquire_instance_lock(): return
     # os.execv() keeps the PID (and therefore the lock) during a controlled
@@ -913,8 +996,11 @@ def main() -> None:
     if not args.no_llm:
         safe_step("LLM", ensure_llm_server)
         safe_step("Vision", ensure_vision_server)
+    if not args.no_video_model_download:
+        # Multi-GB, resumable download: must never delay the dashboard, ComfyUI or the render worker.
+        threading.Thread(target=lambda: safe_step("Wan-2.2-Modelle", ensure_wan22_quality_models), name="wan22-download", daemon=True).start()
     if not args.no_render_worker:
-        if not args.no_install: safe_step("ComfyUI", ensure_comfyui_install)
+        if not args.no_install or args.install_comfyui: safe_step("ComfyUI", ensure_comfyui_install)
         safe_step("ComfyUI", ensure_comfyui)
         COMFYUI_WATCHDOG = True
         ensure_local_render_worker(monitor_url, client_id)

@@ -34,3 +34,16 @@ models: {}
 transcription: {backend: faster_whisper}
 """, encoding="utf-8")
     assert load_config(config_path).models.transcription_backend == "faster_whisper"
+
+
+def test_comfyui_renderer_is_private_to_seriesai(tmp_path):
+    root = Path(__file__).parents[1]
+    source = (root / "config.yaml").read_text(encoding="utf-8")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(source.replace("http://127.0.0.1:8189", "http://127.0.0.1:8188"), encoding="utf-8")
+    with pytest.raises(ValueError, match="private API"):
+        load_config(config_path)
+
+    config_path.write_text(source.replace('comfyui: "../ComfyUI/ComfyUI"', 'comfyui: "../shared/ComfyUI"'), encoding="utf-8")
+    with pytest.raises(ValueError, match="next to this project"):
+        load_config(config_path)

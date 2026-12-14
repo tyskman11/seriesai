@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from .backends.comfyui import ComfyUIWorkflowBackend
+from .backends.comfyui import ComfyUIRenderInterrupted, ComfyUIWorkflowBackend
 from .config import load_config
 from .logging_config import configure_logging, get_logger
 
@@ -94,7 +94,11 @@ def run(master_url: str, worker_id: str, config_path: Path, poll_seconds: float,
             try:
                 backend.ensure_running(intensity, config.hardware.gpu_vram_gb, log.info)
             except RuntimeError as error:
-                log.error(f"ComfyUI: {error}"); time.sleep(30); continue
+                # Do not claim, fail or recreate a shot while the private renderer
+                # is unavailable.  The unchanged queue is resumed automatically
+                # once ComfyUI answers on its configured local endpoint.
+                log.warning("ComfyUI noch nicht bereit; Render-Warteschlange bleibt erhalten und wartet: %s", error)
+                time.sleep(30); continue
             inflight = request_json(base + "/render-queue/worker/" + worker_id + "/inflight").get("item")
             if inflight:
                 item_id, spec = inflight["item_id"], inflight["specification"]
@@ -113,7 +117,7 @@ def run(master_url: str, worker_id: str, config_path: Path, poll_seconds: float,
                         result = upload(base + "/render-queue/items/" + item_id + "/upload", worker_id, local_output)
                     log.info(f"Wiederhergestellter Shot fertig: {result.get('output_path', local_output)}")
                 except Exception as error:
-                    request_json(base + "/render-queue/items/" + item_id + "/fail", {"worker_id": worker_id, "error": str(error), "retry": True})
+                    request_json(base + "/render-queue/items/" + item_id + "/fail", {"worker_id": worker_id, "error": str(error), "retry": not isinstance(error, ComfyUIRenderInterrupted)})
                     log.exception("Wiederhergestellter Shot fehlgeschlagen: %s", error)
                 if intensity_pause: time.sleep(intensity_pause)
                 continue
@@ -130,8 +134,13 @@ def run(master_url: str, worker_id: str, config_path: Path, poll_seconds: float,
                     result = upload(base + "/render-queue/items/" + item_id + "/upload", worker_id, local_output)
                 log.info(f"Shot fertig: {result.get('output_path', local_output)}")
             except Exception as error:
-                request_json(base + "/render-queue/items/" + item_id + "/fail", {"worker_id": worker_id, "error": str(error), "retry": True})
-                log.exception("Shot fehlgeschlagen, Retry gespeichert: %s", error)
+                request_json(base + "/render-queue/items/" + item_id + "/fail", {"worker_id": worker_id, "error": str(error), "retry": not isinstance(error, ComfyUIRenderInterrupted)})
+                log.exception("Shot fehlgeschlagen: %s", error)
+                cause = error.__cause__
+                if isinstance(cause, HTTPError) and cause.code in {429, 502, 503, 504}:
+                    # A healthy /system_stats response does not imply the pool
+                    # can accept a new prompt. Pace retries while it recovers.
+                    time.sleep(max(30, poll_seconds))
             if intensity_pause: time.sleep(intensity_pause)
         except (HTTPError, URLError, OSError, json.JSONDecodeError) as error:
             outage += 1

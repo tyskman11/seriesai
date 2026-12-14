@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import BaseModel, Field
@@ -54,7 +55,7 @@ class LlmConfig(BaseModel):
     hf_file: str | None = None
     ctx_size: int = Field(default=16384, ge=512)
     gpu_layers: int = Field(default=99, ge=0)   # llama.cpp offloads what fits; lower it for small GPUs
-    timeout_seconds: int = Field(default=1200, ge=1)  # generous: CPU fallback under concurrent GPU render load is slow
+    timeout_seconds: int | None = Field(default=None, ge=1)  # None = unbegrenzt, lokal und fortsetzbar
 
     @property
     def model_name(self) -> str:
@@ -63,13 +64,16 @@ class LlmConfig(BaseModel):
 
 class ComfyUIConfig(BaseModel):
     """Local ComfyUI API settings; no remote endpoint is accepted by policy."""
-    api_url: str = "http://127.0.0.1:8188"
+    api_url: str = "http://127.0.0.1:8189"
     workflow_template: Path | None = None
     # Used instead of workflow_template whenever a shot has a reference_image (a real face
     # crop of its character), so generated people actually resemble the original cast.
     img2video_workflow_template: Path | None = None
+    # Used automatically once the explicitly downloaded Wan quality profile is
+    # complete.  Until then SeriesAI keeps the existing compatible workflow.
+    quality_img2video_workflow_template: Path | None = None
     poll_seconds: float = Field(default=2.0, ge=.2, le=30)
-    timeout_seconds: int = Field(default=7200, ge=30)
+    timeout_seconds: int | None = Field(default=None, ge=30)  # None = keine Render-Laufzeitgrenze
     # None means "derive from hardware.work_intensity" (see load_config); set explicitly here
     # to override that derivation regardless of the chosen intensity preset.
     steps: int | None = Field(default=None, ge=1, le=150)
@@ -147,6 +151,15 @@ def load_config(path: Path | str) -> AppConfig:
         config.comfyui_api.workflow_template = _resolve_path(config.paths.project_root, config.comfyui_api.workflow_template)
     if config.comfyui_api.img2video_workflow_template:
         config.comfyui_api.img2video_workflow_template = _resolve_path(config.paths.project_root, config.comfyui_api.img2video_workflow_template)
+    if config.comfyui_api.quality_img2video_workflow_template:
+        config.comfyui_api.quality_img2video_workflow_template = _resolve_path(config.paths.project_root, config.comfyui_api.quality_img2video_workflow_template)
+    if config.models.video_backend == "comfyui":
+        private_comfyui = (config.paths.project_root.parent / "ComfyUI" / "ComfyUI").resolve()
+        endpoint = urlsplit(config.comfyui_api.api_url)
+        if config.paths.comfyui != private_comfyui:
+            raise ValueError("SeriesAI-ComfyUI must be located at ../ComfyUI/ComfyUI next to this project.")
+        if endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "localhost"} or endpoint.port != 8189:
+            raise ValueError("SeriesAI-ComfyUI must use its private API http://127.0.0.1:8189.")
     if config.piper.models_root:
         config.piper.models_root = _resolve_path(config.paths.project_root, config.piper.models_root)
     default_steps, default_cfg = INTENSITY_RENDER_DEFAULTS.get(config.hardware.work_intensity, INTENSITY_RENDER_DEFAULTS["full"])

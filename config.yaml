@@ -1,7 +1,9 @@
 paths:
   project_root: "."
   series_root: "Series"
-  comfyui: "../00 - DO NOT LIST/ComfyUI_windows_portable/ComfyUI"
+  # Gemeinsame, lokale ComfyUI-Installation des NAS. Der Dienst bleibt auf
+  # Loopback und wird vom Pool-Agenten getrennt von SeriesAI überwacht.
+  comfyui: "../ComfyUI/ComfyUI"
   ffmpeg: "ffmpeg"
   # Vendored automatically (git clone + its own venv) the first time train-character-lora runs.
   ai_toolkit: "runtime/ai-toolkit"
@@ -43,7 +45,7 @@ llm:
   hf_file: "Qwen3-8B-Q4_K_M.gguf"
   ctx_size: 16384
   gpu_layers: 99
-  timeout_seconds: 1200   # generous: CPU fallback under concurrent GPU render load is slow
+  timeout_seconds: null   # lokale CPU/GPU-Inferenz darf unbegrenzt dauern
 
 # Separater lokaler Vision-Dienst fuer Bild- und Video-Keyframes. Die Dateien werden beim
 # SeriesAI-Setup direkt vom angegebenen Repository geladen, fortgesetzt und per SHA-256 geprueft.
@@ -56,17 +58,19 @@ vision:
   mmproj_file: "mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf"
   ctx_size: 4096
   gpu_layers: 0
+  # Qwen-VL needs at least 1024 image tokens for reliable visual grounding.
+  image_min_tokens: 1024
 
-# Optional local ComfyUI API renderer. Keep video_backend null until a local
-# API workflow template has been exported and configured here.
+# Ausschliesslich lokaler SeriesAI-ComfyUI-Renderer. Port 8189 ist bewusst nicht
+# der ComfyUI-Standardport 8188, damit keine andere Projektinstanz uebernommen wird.
 comfyui_api:
-  api_url: "http://127.0.0.1:8188"
-  workflow_template: "workflows/ltx23_gguf_api.json"
-  # Used instead of the above whenever a shot has a real reference face image, so generated
-  # characters actually resemble the original cast instead of a generic text-only guess.
-  img2video_workflow_template: "workflows/ltx23_img2video_api.json"
+  api_url: "http://127.0.0.1:8189"
+  # ComfyUI workflow 565fe229-edfc-450e-adad-fd1ce82507bf.
+  workflow_template: "workflows/video_ltx2_3_i2v_exclusive_api.json"
+  img2video_workflow_template: null
+  quality_img2video_workflow_template: null
   poll_seconds: 2
-  timeout_seconds: 7200
+  timeout_seconds: null   # ein lokaler ComfyUI-Render wird niemals nur wegen Laufzeit abgebrochen
   # Leave unset (null) to derive both from hardware.work_intensity; set explicitly to pin
   # render quality regardless of the chosen intensity preset.
   steps: null
@@ -96,3 +100,12 @@ processing:
 localization:
   analysis_language: "de"
   output_language: "de"
+
+# Automatische Benennung von Gesichtsgruppen ueber oeffentliche Besetzungsfotos.
+# Live-Action: TMDB (kostenloser API-Schluessel von themoviedb.org, hier oder als Umgebungsvariable
+# TMDB_API_KEY). Anime: Jikan/MyAnimeList, ohne Schluessel. Es wird nur der Serientitel gesendet.
+# Eine Gruppe wird nur zugeordnet, wenn Gesicht UND Figurenname eindeutig passen; sonst Vorschlag.
+web_references:
+  enabled: true
+  tmdb_api_key: null
+  auto_assign: true

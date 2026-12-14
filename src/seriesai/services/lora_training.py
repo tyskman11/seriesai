@@ -158,7 +158,7 @@ class LoraTrainingService:
         if kind not in {"image", "video"}:
             raise ValueError("kind must be 'image' or 'video'")
         dataset = self.prepare_image_dataset(character_id) if kind == "image" else self.prepare_video_clips(character_id)
-        dataset_root = (self.config.paths.project_root / "datasets" / character_id / "images") if kind == "image" else Path(dataset["clips_root"])
+        dataset_root = Path(dataset["images_root"]) if kind == "image" else Path(dataset["clips_root"])
         ai_toolkit_root = self._ai_toolkit_root()
         output_root = self.config.paths.series_root / "models" / f"lora_{kind}_runs" / character_id
         config_path = output_root / "config.yaml"

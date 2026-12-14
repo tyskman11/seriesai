@@ -13,7 +13,10 @@ module.exports = {
   // The NAS supervisor must bring up the dashboard first.  Model downloads
   // and optional GPU services are explicit jobs; otherwise an interrupted
   // download can hold the single-instance lock and make the dashboard vanish.
-  nasArgs: ['serve', '--yes', '--no-install', '--no-llm', '--no-render-worker'],
+  // ComfyUI and its local render worker belong to the NAS service.  Do not
+  // suppress them here: doing so made the dashboard advertise ComfyUI while
+  // never attempting to start it.
+  nasArgs: ['serve', '--yes', '--no-install', '--no-llm'],
   alive: 'http://127.0.0.1:8770/',   // Antwort = start.py laeuft; der Pool startet das Projekt nie selbst
   browserOnly: true,
   createTask: ctx => queue.nextTask(ctx.userId),

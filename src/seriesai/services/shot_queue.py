@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import random
+import subprocess
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,7 +11,7 @@ from pathlib import Path
 from ..backends.comfyui import DEFAULT_NEGATIVE_PROMPT
 from ..config import AppConfig
 from ..db import Database
-from ..paths import project_relative
+from ..paths import project_path, project_relative
 
 
 class ShotQueueService:
@@ -40,6 +41,61 @@ class ShotQueueService:
             if path: loras[character_id] = path
         return loras
 
+    def _episode_reference(self, series_id: str, target: Path) -> str:
+        root = self.config.paths.project_root
+        with self.database.connect() as connection:
+            generated = connection.execute("""
+                SELECT json_extract(checkpoint_json, '$.result.episode_path') AS path
+                FROM generation_jobs WHERE series_id=? AND job_type='episode_pipeline'
+                  AND status='completed' ORDER BY updated_at DESC, created_at DESC
+            """, (series_id,)).fetchall()
+            imported = connection.execute("""
+                SELECT source_path AS path FROM episodes WHERE series_id=? AND source_deleted=0
+                  AND source_path IS NOT NULL
+                ORDER BY season_number DESC, episode_number DESC, created_at DESC, episode_id DESC
+            """, (series_id,)).fetchall()
+
+        for rows, is_generated in ((generated, True), (imported, False)):
+            for row in rows:
+                if not row["path"]:
+                    continue
+                source = project_path(root, row["path"])
+                if not source.is_file():
+                    continue
+                if is_generated:
+                    seek, frame_options = ["-sseof", "-2"], ["-update", "1"]
+                else:
+                    ffprobe = Path(self.config.paths.ffmpeg)
+                    ffprobe = str(ffprobe.with_name(ffprobe.name.replace("ffmpeg", "ffprobe")))
+                    try:
+                        probe = subprocess.run(
+                            [ffprobe, "-v", "error", "-select_streams", "v:0",
+                             "-show_entries", "stream=duration:format=duration", "-of", "json", str(source)],
+                            check=True, capture_output=True, timeout=60,
+                        )
+                        metadata = json.loads(probe.stdout)
+                        streams = metadata.get("streams") or [{}]
+                        stream_duration = streams[0].get("duration")
+                        duration = float(stream_duration if stream_duration not in (None, "N/A") else metadata["format"]["duration"])
+                    except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+                        continue   # unreadable source: try the next candidate episode
+                    seek = ["-ss", f"{max(0.0, duration - 120):.3f}"]
+                    frame_options = ["-frames:v", "1"]
+                temporary = target.with_name(f"{target.stem}.{uuid.uuid4().hex}.png")
+                try:
+                    subprocess.run(
+                        [self.config.paths.ffmpeg, "-nostdin", "-v", "error", "-y", *seek,
+                         "-i", str(source), "-map", "0:v:0", *frame_options, str(temporary)],
+                        check=True, capture_output=True, timeout=120,
+                    )
+                    if not temporary.is_file():
+                        raise RuntimeError(f"Kein Startbild aus {source.name} extrahiert.")
+                    temporary.replace(target)
+                finally:
+                    temporary.unlink(missing_ok=True)
+                return project_relative(root, target)
+        raise ValueError("Kein Episodenstartbild möglich: Für diese Serie liegt keine fertige oder importierte Videodatei vor.")
+
     def create(self, outline_path: Path, job_id: str | None = None) -> dict:
         document = json.loads(outline_path.read_text(encoding="utf-8"))
         if document.get("status") not in {"continuity_checked", "draft_ready"}:
@@ -52,7 +108,10 @@ class ShotQueueService:
         shots_root = output_root / "shots"
         shots_root.mkdir(parents=True, exist_ok=True)
         all_character_ids = sorted({character_id for scene in document["outline"]["scenes"] for character_id in scene["character_ids"]})
-        reference_images = self._reference_images(all_character_ids)
+        template = self.config.comfyui_api.workflow_template
+        use_episode_frame = bool(template and json.loads(template.read_text(encoding="utf-8")).get("_exclusive_image_to_video"))
+        episode_image = self._episode_reference(series_id, output_root / "episode_start.png") if use_episode_frame else None
+        reference_images = {} if episode_image else self._reference_images(all_character_ids)
         loras = self._loras(all_character_ids)
         items: list[dict] = []
         sequence = 0
@@ -68,7 +127,7 @@ class ShotQueueService:
             for index, line in enumerate(scene.get("dialogue", [])):
                 dialogue_per_part[index % len(part_durations)].append(line)
             # The scene's first listed character anchors the shot's identity image, if one is reviewed.
-            reference_image = next((reference_images[character_id] for character_id in scene["character_ids"] if character_id in reference_images), None)
+            reference_image = episode_image or next((reference_images[character_id] for character_id in scene["character_ids"] if character_id in reference_images), None)
             lora_name = next((loras[character_id] for character_id in scene["character_ids"] if character_id in loras), None)
             for part, (duration, lines) in enumerate(zip(part_durations, dialogue_per_part), start=1):
                 sequence += 1
