@@ -59,6 +59,63 @@ class CharacterReferenceImageService:
                 skipped += 1
         return {"series_id": series_id, "created": created, "skipped": skipped}
 
+    def collect_faces(self, series_id: str, match: bool = True) -> dict:
+        """Save every qualifying detection from available scene frames for manual review."""
+        import cv2
+
+        detector = self._load_detector()
+        root = self.config.paths.project_root
+        with self.database.connect() as connection:
+            episodes = connection.execute("""
+                SELECT e.episode_id, e.source_metadata_json FROM episodes e
+                JOIN analysis_runs r ON r.episode_id=e.episode_id
+                WHERE e.series_id=? AND r.stage_name='scene_detection' AND r.status='completed'
+                ORDER BY e.episode_id
+            """, (series_id,)).fetchall()
+        found = 0
+        for index, episode in enumerate(episodes, 1):
+            episode_id = episode["episode_id"]
+            cache = project_path(root, episode["source_metadata_json"]).parent
+            crops = cache / "detected_faces"
+            marker = crops / "scan-v1.done"
+            frames = sorted((cache / "scene_frames").glob("scene_*.jpg"))
+            if marker.exists() or not frames:
+                continue
+            crops.mkdir(parents=True, exist_ok=True)
+            for frame in frames:
+                image = cv2.imread(str(frame))
+                if image is None:
+                    raise RuntimeError(f"Szenenbild nicht lesbar: {frame.name}")
+                height, width = image.shape[:2]
+                detector.setInputSize((width, height))
+                _, faces = detector.detect(image)
+                rows = []
+                for face_index, face in enumerate(faces if faces is not None else ()):
+                    x, y, w, h = map(int, face[:4])
+                    if w < 40 or h < 40 or face[14] < 0.85:
+                        continue
+                    target = crops / f"{frame.stem}_{face_index}.jpg"
+                    reference_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"seriesai:{episode_id}:{frame.stem}:{face_index}"))
+                    if not target.is_file():
+                        self._save_crop(frame, (x, y, w, h), target)
+                    rows.append((reference_id, series_id, project_relative(root, target), float(face[14]), episode_id))
+                if rows:
+                    with self.database.connect() as connection:
+                        connection.executemany("""
+                            INSERT OR IGNORE INTO visual_references
+                            (reference_id,entity_type,entity_id,reference_kind,file_path,quality_score,source_episode_id)
+                            VALUES (?,'detected_face',?,'detected_face',?,?,?)
+                        """, rows)
+                    found += len(rows)
+            marker.touch()
+            print(f"[GESICHTER-SUCHE] {index}/{len(episodes)} Folgen · {found} Gesichter gefunden", flush=True)
+        if not match:   # the caller matches from cached embeddings instead of re-reading every crop
+            return {"series_id": series_id, "faces_processed": found, "matching": None}
+        from .character_face_dataset import CharacterFaceDatasetService
+
+        matching = CharacterFaceDatasetService(self.config, self.database).assign_detected_faces(series_id)
+        return {"series_id": series_id, "faces_processed": found, "matching": matching}
+
     def create_for_candidate(self, candidate_id: str, evidence: list[str], force: bool = False) -> bool:
         with self.database.connect() as connection:
             existing = connection.execute("SELECT reference_id,file_path FROM visual_references WHERE entity_type='character_candidate' AND entity_id=? AND reference_kind='review_face'", (candidate_id,)).fetchone()
@@ -121,4 +178,5 @@ class CharacterReferenceImageService:
         left, top = max(0, x - margin_x), max(0, y - int(margin_y * 1.3))  # a bit more headroom above than below
         right, bottom = min(width, x + w + margin_x), min(height, y + h + margin_y)
         target.parent.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(target), image[top:bottom, left:right])
+        if not cv2.imwrite(str(target), image[top:bottom, left:right]):
+            raise OSError(f"Gesichtsbild konnte nicht gespeichert werden: {target.name}")

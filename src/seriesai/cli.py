@@ -76,6 +76,10 @@ def build_parser() -> argparse.ArgumentParser:
     semantic_parser.add_argument("episode_id")
     semantic_series_parser = subparsers.add_parser("analyze-series-semantics", help="Create resumable Series-Brain event summaries for every completed transcript")
     semantic_series_parser.add_argument("--series-id", required=True)
+    full_analysis_parser = subparsers.add_parser("analyze-series", help="Run the complete resumable local analysis chain for one series")
+    full_analysis_parser.add_argument("--series-id", required=True)
+    full_analysis_parser.add_argument("--threshold", type=float, default=27.0)
+    full_analysis_parser.add_argument("--skip-faces", action="store_true", help="Skip the automatic face search/grouping stage (use for drawn or anime series)")
     inventory_parser = subparsers.add_parser("propose-characters", help="Propose reviewable character identities from all completed Series-Brain analyses")
     inventory_parser.add_argument("--series-id", required=True)
     candidate_list_parser = subparsers.add_parser("list-character-candidates", help="List reviewable character proposals without changing Series Brain")
@@ -99,6 +103,23 @@ def build_parser() -> argparse.ArgumentParser:
     reference_parser = subparsers.add_parser("prepare-character-reference-images", help="Select one local face reference from evidence episodes for each character proposal")
     reference_parser.add_argument("--force", action="store_true", help="Redetect and replace existing references (use after a face-detector fix or bad crops)")
     reference_parser.add_argument("--series-id", required=True)
+    subparsers.add_parser("collect-detected-faces", help="Collect unassigned face crops from scene frames").add_argument("--series-id", required=True)
+    cluster_faces_parser = subparsers.add_parser("cluster-faces", help="Embed all open detected faces once, group them into face clusters and write the review page (resumable)")
+    cluster_faces_parser.add_argument("--series-id", required=True)
+    cluster_faces_parser.add_argument("--force", action="store_true", help="Replace existing clusters even if some were already reviewed")
+    assign_face_parser = subparsers.add_parser("assign-face-cluster", help="Name a whole face cluster as an approved character and match the rest of the series to it")
+    assign_face_parser.add_argument("--cluster-id", required=True)
+    assign_face_parser.add_argument("--character-id", required=True)
+    unassign_face_parser = subparsers.add_parser("unassign-face-cluster", help="Undo the naming of a face cluster; its faces become open again and it is not linked online again")
+    unassign_face_parser.add_argument("--cluster-id", required=True)
+    reject_face_parser = subparsers.add_parser("reject-face-cluster", help="Reject a face cluster (extras, crowds, drawn faces, mixed identities)")
+    reject_face_parser.add_argument("--cluster-id", required=True)
+    link_online_parser = subparsers.add_parser("link-faces-online", help="Name face clusters from public cast photos (TMDB / Jikan); weak matches stay suggestions")
+    link_online_parser.add_argument("--series-id", required=True)
+    link_online_parser.add_argument("--no-auto", action="store_true", help="Only store suggestions, never assign a cluster automatically")
+    link_online_parser.add_argument("--reenable-auto", action="store_true", help="Lift the automatic-assignment opt-out that 'unassign-face-cluster' set for this series")
+    scene_cast_parser = subparsers.add_parser("show-scene-cast", help="List the characters recognised by face in each scene frame of one episode")
+    scene_cast_parser.add_argument("--episode-id", required=True)
     planner_parser = subparsers.add_parser("plan-episode", help="Create a local review-only episode outline from the Series Brain")
     planner_parser.add_argument("--series-id", required=True)
     planner_parser.add_argument("--idea", required=True)
@@ -310,6 +331,67 @@ def _run(args, config) -> None:
         results = SemanticAnalysisService(config, db).analyze_ready_episodes(args.series_id, reporter.update)
         counts = {status: sum(item["status"] == status for item in results) for status in {item["status"] for item in results}}
         print(json.dumps({"series_id": args.series_id, "queued": total, "counts": counts, "language": config.localization.analysis_language}, ensure_ascii=False))
+    elif args.command == "analyze-series":
+        from .services.scene_detection import SceneDetectionService
+        db = Database(config.paths.series_root / "series.db")
+        db.initialize(config.paths.project_root / "backups" / "migrations")
+        # A full analysis is one visible queue job, but its three resumable
+        # stages need individual progress records so the dashboard can show a
+        # meaningful stage and ETA instead of appearing frozen for hours.
+        with db.connect() as connection:
+            scene_total = connection.execute(
+                "SELECT COUNT(*) FROM episodes e LEFT JOIN analysis_runs r ON r.episode_id=e.episode_id "
+                "AND r.stage_name='scene_detection' AND r.status='completed' WHERE e.series_id=? AND r.analysis_run_id IS NULL",
+                (args.series_id,),
+            ).fetchone()[0]
+        scene_reporter = ProgressReporter("SCENES", scene_total)
+        scene_reporter.starting(args.series_id)
+        scenes = SceneDetectionService(config, db).analyze_ready_episodes(args.series_id, args.threshold, scene_reporter.update)
+
+        with db.connect() as connection:
+            transcript_total = connection.execute(
+                "SELECT COUNT(*) FROM episodes e LEFT JOIN transcripts t ON t.episode_id=e.episode_id AND t.status='completed' "
+                "WHERE e.series_id=? AND t.transcript_id IS NULL",
+                (args.series_id,),
+            ).fetchone()[0]
+        transcript_reporter = ProgressReporter("TRANSCRIBE", transcript_total)
+        transcript_reporter.starting(args.series_id)
+        transcripts = TranscriptionService(config, db).transcribe_ready_episodes(args.series_id, transcript_reporter.update)
+
+        with db.connect() as connection:
+            semantic_total = connection.execute(
+                "SELECT COUNT(*) FROM episodes e JOIN transcripts t ON t.episode_id=e.episode_id AND t.status='completed' "
+                "LEFT JOIN analysis_runs r ON r.episode_id=e.episode_id AND r.stage_name='semantic_analysis' AND r.status='completed' "
+                "WHERE e.series_id=? AND r.analysis_run_id IS NULL",
+                (args.series_id,),
+            ).fetchone()[0]
+        semantic_reporter = ProgressReporter("SEMANTIK", semantic_total)
+        semantic_reporter.starting(args.series_id)
+        semantics = SemanticAnalysisService(config, db).analyze_ready_episodes(args.series_id, semantic_reporter.update)
+        faces = {"status": "skipped"}
+        if not args.skip_faces:
+            # Best effort and resumable: a missing face model or dependency must never fail the analysis itself.
+            try:
+                from .services.face_identity import FaceIdentityService
+                faces_service = FaceIdentityService(config, db)
+                CharacterReferenceImageService(config, db).collect_faces(args.series_id, match=False)
+                faces_service.embed_series(args.series_id, lambda done, total, embedded, eta: print(
+                    f"[GESICHTS-EMBEDDINGS] {done}/{total} | ETA {eta // 60}m {eta % 60}s", flush=True))
+                faces_service.match_open_faces(args.series_id)   # cheap: cached embeddings against confirmed anchors
+                try:
+                    faces = {"status": "clustered", "clusters": len(faces_service.cluster_series(args.series_id)["clusters"])}
+                    try:   # name the fresh clusters from public cast photos; offline or unknown titles are not an error
+                        from .services.face_web_reference import FaceWebReferenceService
+                        faces["online"] = FaceWebReferenceService(config, db).link_series(args.series_id)
+                    except Exception as web_error:   # noqa: BLE001
+                        faces["online"] = {"status": "failed", "error": f"{type(web_error).__name__}: {web_error}"}
+                except ValueError as reason:
+                    # Reviewed clusters must not be replaced; their anchors still match the new faces cheaply.
+                    faces = ({"status": "matched", "matching": faces_service.match_open_faces(args.series_id)}
+                             if "Reviewed" in str(reason) else {"status": "not-enough-faces"})
+            except Exception as error:   # noqa: BLE001 - reported, never fatal
+                faces = {"status": "failed", "error": f"{type(error).__name__}: {error}"}
+        print(json.dumps({"series_id": args.series_id, "scenes": len(scenes), "transcripts": len(transcripts), "semantics": len(semantics), "faces": faces, "status": "completed"}, ensure_ascii=False))
     elif args.command == "propose-characters":
         db = Database(config.paths.series_root / "series.db")
         db.initialize(config.paths.project_root / "backups" / "migrations")
@@ -383,6 +465,30 @@ def _run(args, config) -> None:
             print(f"[Episode] {stage}: {json.dumps(detail, ensure_ascii=False)}", flush=True)
         result = EpisodePipelineService(config, db, poll_seconds=args.poll_seconds).run(args.series_id, args.idea, args.duration_minutes, args.episode_code, args.notes, report)
         print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif args.command == "collect-detected-faces":
+        db = Database(config.paths.series_root / "series.db")
+        print(json.dumps(CharacterReferenceImageService(config, db).collect_faces(args.series_id), ensure_ascii=False))
+    elif args.command == "link-faces-online":
+        from .services.face_web_reference import FaceWebReferenceService
+        db = Database(config.paths.series_root / "series.db")
+        db.initialize(config.paths.project_root / "backups" / "migrations")
+        print(json.dumps(FaceWebReferenceService(config, db).link_series(args.series_id, False if args.no_auto else None, reenable_auto=args.reenable_auto), ensure_ascii=False, indent=2))
+    elif args.command in {"cluster-faces", "assign-face-cluster", "unassign-face-cluster", "reject-face-cluster", "show-scene-cast"}:
+        from .services.face_identity import FaceIdentityService
+        db = Database(config.paths.series_root / "series.db")
+        db.initialize(config.paths.project_root / "backups" / "migrations")
+        service = FaceIdentityService(config, db)
+        if args.command == "cluster-faces":
+            def report(done: int, total: int, embedded: int, eta_seconds: int) -> None:
+                print(f"[Gesichts-Embeddings] {done}/{total} · {embedded} verwertbar | ETA {eta_seconds // 60}m {eta_seconds % 60}s", flush=True)
+            embedding = service.embed_series(args.series_id, report)
+            output = {"embedding": embedding, "clusters": service.cluster_series(args.series_id, args.force),
+                      "review": service.review_clusters(args.series_id)}
+        elif args.command == "assign-face-cluster": output = service.assign_cluster(args.cluster_id, args.character_id)
+        elif args.command == "reject-face-cluster": output = service.reject_cluster(args.cluster_id)
+        elif args.command == "unassign-face-cluster": output = service.unassign_cluster(args.cluster_id)
+        else: output = service.scene_cast(args.episode_id)
+        print(json.dumps(output, ensure_ascii=False, indent=2))
     elif args.command == "prepare-character-reference-images":
         db = Database(config.paths.series_root / "series.db")
         db.initialize(config.paths.project_root / "backups" / "migrations")

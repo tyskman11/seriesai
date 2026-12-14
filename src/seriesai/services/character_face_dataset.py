@@ -72,6 +72,80 @@ class CharacterFaceDatasetService:
         aligned = recognizer.alignCrop(image, best)
         return recognizer.feature(aligned), best
 
+    @staticmethod
+    def _confident_match(scores: dict[str, float]) -> str | None:
+        ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+        if not ranked or ranked[0][1] < 0.60:
+            return None
+        if len(ranked) > 1 and ranked[0][1] - ranked[1][1] < 0.10:
+            return None
+        return ranked[0][0]
+
+    def assign_detected_faces(self, series_id: str) -> dict:
+        """Compare open crops only with human-assigned references from this series."""
+        from collections import defaultdict
+
+        import cv2
+
+        with self.database.connect() as connection:
+            references = connection.execute("""
+                SELECT v.entity_id, v.file_path FROM visual_references v
+                JOIN characters c ON c.character_id=v.entity_id
+                WHERE c.series_id=? AND c.active=1 AND v.entity_type='character'
+                  AND (v.reference_kind='confirmed_face'
+                       OR (v.reference_kind='training_crop' AND v.file_path LIKE '%/detected_faces/%'))
+            """, (series_id,)).fetchall()
+            detections = connection.execute("""
+                SELECT reference_id, file_path FROM visual_references
+                WHERE entity_type='detected_face' AND entity_id=? AND reference_kind='detected_face'
+                ORDER BY source_episode_id, reference_id
+            """, (series_id,)).fetchall()
+        if not references or not detections:
+            return {"anchors": 0, "checked": 0, "assigned": 0}
+
+        detector, recognizer = self._load_detector(), self._load_recognizer()
+        root = self.config.paths.project_root
+
+        def embedding(stored_path):
+            path = project_path(root, stored_path)
+            if not path.is_file():
+                return None
+            image = cv2.imread(str(path))
+            if image is None:
+                return None
+            result = self._embed_best_face(image, detector, recognizer)
+            return result[0] if result is not None else None
+
+        anchors = defaultdict(list)
+        for reference in references:
+            vector = embedding(reference["file_path"])
+            if vector is not None:
+                anchors[reference["entity_id"]].append(vector)
+        if not anchors:
+            return {"anchors": 0, "checked": 0, "assigned": 0}
+
+        assigned = 0
+        for index, detection in enumerate(detections, 1):
+            vector = embedding(detection["file_path"])
+            if vector is not None:
+                scores = {
+                    character: max(float(recognizer.match(anchor, vector, cv2.FaceRecognizerSF_FR_COSINE))
+                                   for anchor in vectors)
+                    for character, vectors in anchors.items()
+                }
+                character = self._confident_match(scores)
+                if character:
+                    with self.database.connect() as connection:
+                        assigned += connection.execute("""
+                            UPDATE visual_references
+                            SET entity_type='character',entity_id=?,reference_kind='auto_face'
+                            WHERE reference_id=? AND entity_type='detected_face'
+                              AND entity_id=? AND reference_kind='detected_face'
+                        """, (character, detection["reference_id"], series_id)).rowcount
+            if index % 100 == 0 or index == len(detections):
+                print(f"[GESICHTER] {index}/{len(detections)} verglichen, {assigned} automatisch zugeordnet", flush=True)
+        return {"anchors": sum(map(len, anchors.values())), "checked": len(detections), "assigned": assigned}
+
     def collect_training_images(self, character_id: str, target_count: int = DEFAULT_TARGET_COUNT) -> dict:
         import cv2
         with self.database.connect() as connection:
