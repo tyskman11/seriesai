@@ -15,6 +15,27 @@ Before an existing ComfyUI file is modified in any future phase, a timestamped c
 - **Generate Episode / Continuity Check**: produces structured plans and violations.
 - **Generate Shot Queue / Queue Status / Render Episode**: creates backend-neutral per-shot work, exposes resumable status, and assembles completed shots.
 - **Commit Episode**: the only node allowed to write a reviewed episode into canonical history.
+## Default video workflow: LTX-2.3 two-stage (`workflows/video_ltx2_3_i2v_two_stage_api.json`)
+
+The shot queue renders every shot from an episode frame with the LTX-2.3 22B model
+in the two-stage layout of ComfyUI's official *Image to Video (LTX-2.3)* blueprint:
+
+1. **Stage 1** renders at half size (512x288) in 8 steps with the distilled LoRA
+   (`ltx-2.3-22b-distilled-lora-384`, strength 0.5) at cfg 1, which means one model
+   pass per step instead of two.
+2. The latent is upscaled x2 with `ltx-2.3-spatial-upscaler-x2-1.1`.
+3. **Stage 2** refines it in 3 steps and decodes at a native **1024x576** (exact 16:9).
+   The input frame is center-cropped, so there are no black bars, and passed through
+   `LTXVPreprocess` so the model does not freeze the picture.
+
+Compared with the earlier single-stage 576x384 / 20 step / cfg 4 workflow, this gives
+more than three times the pixels at roughly 40 % less compute. On the CPU-only NAS a
+10 s shot is still a matter of many hours. To change the resolution, set the `ImageScale`
+size (final) and the `EmptyLTXVLatentVideo` size (exactly half); both must stay multiples of
+64 / 32. The file keeps the `_exclusive_image_to_video` marker and the SeriesAI placeholders
+(`prompt`, `negative_prompt`, `image_filename`, `frame_count`, `fps`, `seed`, `output_prefix`).
+`tests/test_video_workflow_templates.py` guards that contract.
+
 ## High-quality Wan 2.2 profile
 
 For shots with a real character or scene reference, SeriesAI automatically

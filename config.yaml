@@ -65,8 +65,8 @@ vision:
 # der ComfyUI-Standardport 8188, damit keine andere Projektinstanz uebernommen wird.
 comfyui_api:
   api_url: "http://127.0.0.1:8189"
-  # ComfyUI workflow 565fe229-edfc-450e-adad-fd1ce82507bf.
-  workflow_template: "workflows/video_ltx2_3_i2v_exclusive_api.json"
+  # LTX-2.3 two-stage (distilled LoRA + x2 latent upscale), 1024x576; see docs/COMFYUI.md.
+  workflow_template: "workflows/video_ltx2_3_i2v_two_stage_api.json"
   img2video_workflow_template: null
   quality_img2video_workflow_template: null
   poll_seconds: 2
